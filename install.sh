@@ -30,11 +30,17 @@ for d in ${(s/:/)PATH}; do
   if [[ -x "$d/codex" ]]; then REAL_CODEX="$d/codex"; break; fi
 done
 [[ -z "$REAL_CODEX" ]] && { print -u2 "cxp shim: real codex not found on PATH"; exit 127; }
+CXP_AGENT="$HOME/.codexpool/cxp-agent"
 case "${1:-}" in
-  login|logout|--version|-V|--help|-h|mcp|completion)
+  login)
+    [[ -x "$CXP_AGENT" ]] && exec "$CXP_AGENT" login "${@:2}"
+    exec "$REAL_CODEX" "$@" ;;
+  logout|--version|-V|--help|-h|mcp|completion)
     exec "$REAL_CODEX" "$@" ;;
 esac
-CXP_AGENT="$HOME/.codexpool/cxp-agent"
+# Boundaries (never exopriors-core, never acquisition tooling) are ADVISORY and
+# live in ~/.codex/AGENTS.md (operator 2026-09-09 20:45). No cwd/remote/body
+# matching here: every mechanical guard tried misfired on legitimate repos.
 [[ -x "$CXP_AGENT" ]] && exec "$CXP_AGENT" __codex "$@"
 exec "$REAL_CODEX" "$@"
 SHIM

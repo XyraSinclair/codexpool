@@ -117,6 +117,30 @@ SSE_PREFIX_MAX_SECONDS = 1.5
 # marking — a stall is not a quota signal). Body streaming is NOT affected;
 # this only covers the pre-header phase.
 UPSTREAM_HEADER_TIMEOUT_SECONDS = max(10, env_int("CXP_UPSTREAM_HEADER_TIMEOUT_SECONDS", 60))
+# --- Content-policy refusal breaker -----------------------------------------
+# A cyber_policy / content-policy refusal is NOT a quota wall: it must never be
+# retried onto a sibling account, because re-sending flagged content walks the
+# whole fleet up the same ramp that OpenAI escalates into a hard ban (the ramp
+# that burned an account 2026-09-08). So a refusal is streamed straight back to
+# codex (which then stops), recorded, and after POLICY_REFUSAL_MAX refusals in
+# POLICY_REFUSAL_WINDOW_SECONDS the account is PARKED in a protective cooldown
+# (reusing the self-healing walled mechanism) and the operator is alerted once.
+POLICY_REFUSAL_WINDOW_SECONDS = max(60, env_int("CXP_POLICY_REFUSAL_WINDOW_SECONDS", 900))
+POLICY_REFUSAL_MAX = max(1, env_int("CXP_POLICY_REFUSAL_MAX", 3))
+POLICY_COOLDOWN_SECONDS = max(300, env_int("CXP_POLICY_COOLDOWN_SECONDS", 3600))
+POLICY_TOKENS = ("cyber_policy", "content_policy", "policy_violation",
+                 "usage_policy", "invalid_prompt")
+# The outbound sensitive-content guard is log-only by default (operator
+# 2026-09-09 02:30): it was refusing legitimate work on context vocabulary.
+# CXP_GUARD_ENFORCE=1 restores hard local refusals.
+GUARD_ENFORCE = env_bool("CXP_GUARD_ENFORCE", False)
+# Codex/exopriors-core boundary (operator 2026-09-09 20:45): ADVISORY, stated in
+# ~/.codex/AGENTS.md, not enforced here. The earlier body-content regex refused
+# any /responses whose tool output merely mentioned /srv/build/exopriors-core —
+# it blocked 360 turns of a ratio-consistency-env session. The shim's cwd/remote
+# check is the only mechanical guard left, and it fires only inside the tree.
+_POLICY_REFUSALS: "collections.defaultdict" = collections.defaultdict(collections.deque)
+_POLICY_ALARMED: dict = {}
 QUOTA_ERROR_TYPES = {"response.failed", "error", "response.error"}
 ACCOUNT_STATES = {"allowed", "walled", "needs_reauth", "unknown"}
 HOP_BY_HOP = {
@@ -391,6 +415,39 @@ def scan_sse_for_quota(buf: bytes) -> Optional[str]:
     return None
 
 
+def _policy_marker_in(hay: str, blob: str) -> Optional[str]:
+    for tok in POLICY_TOKENS:
+        if tok in hay or tok in blob:
+            return tok
+    return None
+
+
+def scan_sse_for_policy(buf: bytes) -> Optional[str]:
+    """Return a content-policy refusal marker in an SSE buffer, else None.
+    Only error/refusal-shaped events are considered, so normal model output that
+    merely mentions a policy token can never trip the breaker."""
+    for obj in iter_sse_json_events(buf):
+        ev_type = str(obj.get("type") or "")
+        code, message = extract_error_code_message(obj)
+        if not (code or message or "error" in ev_type or "refus" in ev_type):
+            continue
+        hay = " ".join(x for x in (code or "", message or "", ev_type)).lower()
+        blob = json.dumps(obj, separators=(",", ":")).lower()
+        hit = _policy_marker_in(hay, blob)
+        if hit:
+            return hit
+    return None
+
+
+def scan_text_for_policy(text: Optional[str]) -> Optional[str]:
+    """Content-policy refusal marker in a non-SSE JSON error body, else None."""
+    code, message = extract_error_from_text(text or "")
+    if not (code or message):
+        return None
+    hay = " ".join(x for x in (code or "", message or "")).lower()
+    return _policy_marker_in(hay, (text or "").lower())
+
+
 
 
 def extract_error_from_text(text: str) -> Tuple[Optional[str], Optional[str]]:
@@ -416,6 +473,59 @@ async def mark_account_walled(acct, path: str, reason: Optional[str]) -> None:
     await persist_account_async(acct)
     why = (reason or "quota")[:80].replace("\n", " ")
     log("WALL %s on %s -> reroute (%s)" % (path, acct.email, why))
+
+
+async def note_policy_refusal(acct, path: str, marker: str) -> None:
+    """Record a content-policy refusal and park the account after a burst.
+    Never reroutes: a refusal must not be re-sent onto a sibling account."""
+    now = time.time()
+    dq = _POLICY_REFUSALS[acct.key]
+    dq.append(now)
+    while dq and now - dq[0] > POLICY_REFUSAL_WINDOW_SECONDS:
+        dq.popleft()
+    n = len(dq)
+    log("POLICY-REFUSAL %s on %s matched %r (%d in %ds)"
+        % (path, acct.email, marker, n, POLICY_REFUSAL_WINDOW_SECONDS))
+    audit_auth_event("policy_refusal", account=acct.email, path=path,
+                     marker=marker, count=n)
+    if n < POLICY_REFUSAL_MAX:
+        return
+    acct.state = "walled"
+    acct.usage_at = now
+    acct.walled_until = max(getattr(acct, "walled_until", 0.0),
+                            now + POLICY_COOLDOWN_SECONDS)
+    await persist_account_async(acct)
+    dq.clear()
+    log("POLICY-COOLDOWN %s parked %ds after %d refusals — protecting it from a ban ramp"
+        % (acct.email, POLICY_COOLDOWN_SECONDS, n))
+    audit_auth_event("policy_cooldown", account=acct.email,
+                     cooldown_s=POLICY_COOLDOWN_SECONDS, count=n)
+    if now - _POLICY_ALARMED.get(acct.key, 0.0) > POLICY_COOLDOWN_SECONDS:
+        _POLICY_ALARMED[acct.key] = now
+        notify_policy_cooldown(acct, n)
+
+
+def notify_policy_cooldown(acct, count: int) -> None:
+    """One sticky operator dialog when an account is parked for policy refusals."""
+    if sys.platform != "darwin":
+        return
+    message = (
+        "codexpool paused %s for %d min after %d content-policy (cyber_policy) "
+        "refusals. The account is protected and nothing was retried. Review what "
+        "was sent before re-enabling; never auto-retry a refusal."
+    ) % (account_hint(acct), POLICY_COOLDOWN_SECONDS // 60, count)
+    script = (
+        "display dialog %s buttons {\"OK\"} default button \"OK\" "
+        "with title \"codexpool account protected\" with icon caution\n"
+    ) % osa_string(message)
+    with contextlib.suppress(Exception):
+        import subprocess
+        subprocess.Popen(
+            ["osascript", "-e", script],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    audit_auth_event("policy_cooldown_notified", account=acct.email, count=count)
 
 
 def clamp_pct(value: int) -> int:
@@ -838,6 +948,60 @@ async def probe_usage(sess: aiohttp.ClientSession, acct: Account,
 # ============================================================================
 #  Proxy server
 # ============================================================================
+DENY_FILE = pathlib.Path(os.path.expanduser("~/.codexpool/codex-deny.txt"))
+
+
+def load_deny_patterns() -> List["re.Pattern[str]"]:
+    """Sensitive-content guard (operator 2026-09-08): compile ~/.codexpool/codex-deny.txt.
+    A request body matching any pattern is refused locally and never reaches OpenAI."""
+    pats: List["re.Pattern[str]"] = []
+    if not DENY_FILE.exists():
+        return pats
+    for line in DENY_FILE.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            pats.append(re.compile(line, re.IGNORECASE))
+        except re.error as e:
+            log("codex-deny: bad pattern %r: %s" % (line, e))
+    return pats
+
+
+DENY_PATTERNS = load_deny_patterns()
+_INSTRUCTION_LEAKS_SEEN: set = set()
+
+
+def deny_match(body: bytes) -> Optional[str]:
+    """Scan only the conversation (`input` items: user/developer messages, tool
+    outputs) — that is where briefs and file contents enter. The harness system
+    prompt (`instructions`) is our own fixed text (skill catalog, AGENTS/RULES) and
+    is excluded: 2026-09-08 16:22 PT it tripped on the OMP skill catalog and would
+    have refused every OMP Codex turn."""
+    if not DENY_PATTERNS:
+        return None
+    try:
+        obj = json.loads(body)
+        text = json.dumps(obj.get("input") if isinstance(obj, dict) else obj,
+                          ensure_ascii=False)
+    except Exception:
+        text = body.decode("utf-8", "ignore")
+    for pat in DENY_PATTERNS:
+        if pat.search(text):
+            return pat.pattern
+    # leak detector (log-only, once per pattern per proxy lifetime): the harness
+    # system prompt is not refused, but sensitive vocabulary appearing there means
+    # a skill catalog / AGENTS / RULES text leaked and must be cleaned at source.
+    with contextlib.suppress(Exception):
+        ins = json.loads(body).get("instructions") or ""
+        for pat in DENY_PATTERNS:
+            if pat.pattern not in _INSTRUCTION_LEAKS_SEEN and pat.search(ins):
+                _INSTRUCTION_LEAKS_SEEN.add(pat.pattern)
+                log("INSTRUCTIONS-LEAK: system prompt matches %r — clean the skill "
+                    "catalog / AGENTS / RULES at source (not refused)" % pat.pattern)
+    return None
+
+
 class Proxy:
     def __init__(self) -> None:
         self.pool: Dict[str, Account] = load_pool()
@@ -880,6 +1044,29 @@ class Proxy:
         finally:
             self._release_keyed_lock(self.usage_locks, account.key, lock)
 
+    def sync_pool(self) -> None:
+        try:
+            disk_pool = load_pool()
+            for k, a in disk_pool.items():
+                if k not in self.pool:
+                    self.pool[k] = a
+                    log("discovered new account on disk: %s (%s)" % (a.email, a.key))
+                else:
+                    existing = self.pool[k]
+                    if a.last_refresh > existing.last_refresh:
+                        existing.access_token = a.access_token
+                        existing.refresh_token = a.refresh_token
+                        existing.id_token = a.id_token
+                        existing.last_refresh = a.last_refresh
+                        if existing.state == "needs_reauth" and a.state != "needs_reauth":
+                            existing.state = a.state
+            for k in list(self.pool.keys()):
+                if k not in disk_pool:
+                    log("removed deleted account from memory pool: %s" % k)
+                    self.pool.pop(k, None)
+        except Exception as e:
+            log("sync_pool error: %s" % e)
+
     # --- account selection ---------------------------------------------------
     async def refresh_all_usage(self, max_age: float = USAGE_TTL) -> None:
         await asyncio.gather(*(self._probe_account(a, max_age)
@@ -897,6 +1084,7 @@ class Proxy:
 
     async def _pick_account_locked(self, thread_key: str,
                                    model: Optional[str] = None) -> Optional[Account]:
+        self.sync_pool()
         def can_serve(a):
             return not (model and model in a.unsupported_models)
         # affinity: keep a chat on its account while that account is still allowed
@@ -957,6 +1145,24 @@ class Proxy:
             return web.Response(status=426, text="websocket not proxied; use http")
 
         body = await request.read()
+        if path.endswith("/responses"):
+            hit = deny_match(body)
+            if hit is not None:
+                # Log-only by default (operator 2026-09-09 02:30: the block was
+                # refusing legitimate work because crawling vocabulary sits in the
+                # context/skill-catalog, not the task). We still record every match
+                # as a tripwire, but never refuse. Set CXP_GUARD_ENFORCE=1 to
+                # restore hard local refusals.
+                if GUARD_ENFORCE:
+                    log("DENY %s matched %r (%d bytes) — refused locally, not sent upstream" % (path, hit, len(body)))
+                    audit_auth_event("sensitive_guard_refused", pattern=hit, path=path, bytes=len(body))
+                    return web.json_response(
+                        {"error": {"message": "codexpool: refused by the sensitive-content guard "
+                                   "(matched /%s/). Crawling, anti-bot, account/proxy-fleet material and "
+                                   "pool identities never go to Codex (operator 2026-09-08); run this on "
+                                   "a Claude subagent instead." % hit}}, status=400)
+                log("GUARD-OBSERVE %s matched %r (%d bytes) — log-only, forwarded" % (path, hit, len(body)))
+                audit_auth_event("sensitive_guard_observed", pattern=hit, path=path, bytes=len(body))
         tkey = self.thread_key(body, request)
         model = None
         with contextlib.suppress(Exception):
@@ -1027,6 +1233,9 @@ class Proxy:
         if up.status == 400 and model:
             text = await up.text()
             up.release()
+            pol = scan_text_for_policy(text)
+            if pol:
+                await note_policy_refusal(acct, path, pol)
             if "not supported when using codex" in text.lower():
                 acct.unsupported_models.add(model)
                 log("model-unsupported: %s cannot serve %s -> reroute"
@@ -1100,6 +1309,8 @@ class Proxy:
                     or b"limit" in chunk
                     or b"quota" in chunk
                     or b"rate" in chunk
+                    or b"policy" in chunk
+                    or b"refus" in chunk
                 ):
                     scan_tail.extend(chunk)
                     if len(scan_tail) > SSE_PREFIX_MAX_BYTES:
@@ -1113,6 +1324,19 @@ class Proxy:
         if is_sse and midstream_wall is None and scan_tail:
             with contextlib.suppress(Exception):
                 midstream_wall = scan_sse_for_quota(bytes(scan_tail) + b"\n\n")
+        # Content-policy refusal breaker: detect a cyber_policy refusal in what
+        # we just streamed back, record it, and park the account after a burst.
+        # Never reroutes (the refusal already went to codex, which stops).
+        if is_sse:
+            policy_marker = None
+            with contextlib.suppress(Exception):
+                if prefix:
+                    policy_marker = scan_sse_for_policy(bytes(prefix))
+                if not policy_marker and scan_tail:
+                    policy_marker = scan_sse_for_policy(bytes(scan_tail) + b"\n\n")
+            if policy_marker:
+                with contextlib.suppress(Exception):
+                    await note_policy_refusal(acct, path, policy_marker)
         if midstream_wall:
             await mark_account_walled(acct, path, midstream_wall)
             self.routes.pop(tkey, None)
@@ -1375,6 +1599,39 @@ def account_hint(acct: Account) -> str:
     if acct.email and acct.email != "?":
         return acct.email
     return acct.key
+def trash_or_remove(path: pathlib.Path) -> None:
+    trash_bin = pathlib.Path("/usr/bin/trash")
+    if trash_bin.exists():
+        subprocess.run([str(trash_bin), str(path)], check=True)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def adopt_credential_conflicts() -> List[pathlib.Path]:
+    """Adopt any orphaned credentials outside ~/.codexpool into the pool,
+    then trash the source file so cxp remains the sole credential owner."""
+    adopted: List[pathlib.Path] = []
+    candidates = sorted(SHARED_CODEX_ACCOUNTS.glob("*.auth.json"))
+    if SHARED_CODEX_AUTH.exists():
+        candidates.append(SHARED_CODEX_AUTH)
+    for path in candidates:
+        try:
+            doc = json.loads(path.read_text())
+            tokens = doc.get("tokens") or {}
+            if not (tokens.get("access_token") or tokens.get("refresh_token") or tokens.get("id_token")):
+                continue
+            key = account_key_from_doc(doc)
+            Account(key, doc).persist(replace_credentials=True)
+            email = b64email(tokens.get("id_token", "")) or "?"
+            audit_auth_event("adopted_external_credentials", account=email, key=key, source=str(path))
+            trash_or_remove(path)
+            adopted.append(path)
+            log("adopted external credentials for %s from %s into pool" % (email, path))
+        except Exception as e:
+            log("failed to adopt external credentials from %s: %s" % (path, e))
+    return adopted
+
+
 def shared_credential_conflicts() -> List[pathlib.Path]:
     conflicts = sorted(SHARED_CODEX_ACCOUNTS.glob("*.auth.json"))
     if SHARED_CODEX_AUTH.exists():
@@ -1671,6 +1928,7 @@ def real_codex_path() -> str:
 
 def launch(codex_args, apply_preset: bool = True) -> None:
     ensure_dirs()
+    adopt_credential_conflicts()
     conflicts = shared_credential_conflicts()
     if conflicts:
         print_credential_conflicts(conflicts)
@@ -1792,6 +2050,7 @@ def status_probe_pool_quiet(pool: Dict[str, Account], allow_refresh: bool) -> No
 
 def cmd_status(repair: bool = False) -> None:
     repair = repair or CXP_STATUS_AUTO_FIX
+    adopt_credential_conflicts()
     pool = load_pool()
     if not pool:
         if repair and status_auto_login_enabled():
