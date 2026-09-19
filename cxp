@@ -37,6 +37,7 @@ import os
 import pathlib
 import plistlib
 import shlex
+import subprocess
 import signal
 import socket
 import sys
@@ -63,6 +64,7 @@ ACCTS = BASE / "accounts"
 LOCKS = BASE / "locks"
 PORT_FILE = BASE / "port"
 LOG_FILE = BASE / "proxy.log"
+PINS_FILE = BASE / "pins.json"
 AUTH_EVENTS = BASE / "auth-events.log"
 NOTIFY_STATE = BASE / "reauth-notification.json"
 AGENT_PROGRAM = BASE / "cxp-agent"
@@ -134,11 +136,9 @@ POLICY_TOKENS = ("cyber_policy", "content_policy", "policy_violation",
 # 2026-09-09 02:30): it was refusing legitimate work on context vocabulary.
 # CXP_GUARD_ENFORCE=1 restores hard local refusals.
 GUARD_ENFORCE = env_bool("CXP_GUARD_ENFORCE", False)
-# Codex/exopriors-core boundary (operator 2026-09-09 20:45): ADVISORY, stated in
-# ~/.codex/AGENTS.md, not enforced here. The earlier body-content regex refused
-# any /responses whose tool output merely mentioned /srv/build/exopriors-core —
-# it blocked 360 turns of a ratio-consistency-env session. The shim's cwd/remote
-# check is the only mechanical guard left, and it fires only inside the tree.
+# Repo boundaries are account pins (load_pins), matched on the request's working
+# directory and git identity, never on body content: a body regex once refused
+# every turn whose tool output merely mentioned a guarded path (360 turns lost).
 _POLICY_REFUSALS: "collections.defaultdict" = collections.defaultdict(collections.deque)
 _POLICY_ALARMED: dict = {}
 QUOTA_ERROR_TYPES = {"response.failed", "error", "response.error"}
@@ -1001,6 +1001,103 @@ def deny_match(body: bytes) -> Optional[str]:
                     "catalog / AGENTS / RULES at source (not refused)" % pat.pattern)
     return None
 
+def load_pins() -> list:
+    """Repo -> account pins from ~/.codexpool/pins.json; absent means no pins.
+
+    {"pins": [{"account": "<email>", "roots": ["~/path"], "remotes": ["substr"]}]}
+    A repo matches by living under a root, by being a worktree of one, or by an
+    origin URL containing a remote substring. A present-but-malformed file
+    raises: silently unpinning would spill a pinned repo onto other accounts.
+    """
+    try:
+        raw = PINS_FILE.read_text()
+    except FileNotFoundError:
+        return []
+    pins = json.loads(raw)["pins"]
+    for pin in pins:
+        if not pin["account"] or not (pin.get("roots") or pin.get("remotes")):
+            raise ValueError("pins.json: each pin needs an account and roots or remotes")
+    return pins
+
+
+def _git_line(d: pathlib.Path, *args: str) -> Optional[str]:
+    try:
+        cp = subprocess.run(["git", "-C", str(d), *args],
+                            capture_output=True, text=True, timeout=1.5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return cp.stdout.strip() if cp.returncode == 0 else None
+
+
+def pinned_account_for_dir(d: pathlib.Path, pins: list) -> Optional[str]:
+    if not pins:
+        return None
+    with contextlib.suppress(OSError):
+        d = d.resolve()
+    common = _git_line(d, "rev-parse", "--git-common-dir")
+    if common is not None:
+        common = pathlib.Path(common)
+        if not common.is_absolute():
+            common = (d / common).resolve()
+    url = (_git_line(d, "remote", "get-url", "origin") or "").lower()
+    for pin in pins:
+        for root in pin.get("roots") or ():
+            root = pathlib.Path(root).expanduser().resolve()
+            if d == root or root in d.parents or common == root / ".git":
+                return pin["account"]
+        if url and any(r.lower() in url for r in pin.get("remotes") or ()):
+            return pin["account"]
+    return None
+
+def extract_request_cwds(body_dict: dict) -> List[str]:
+    cwds = []
+    inp = body_dict.get("input") if isinstance(body_dict, dict) else None
+    if isinstance(inp, list):
+        for item in inp:
+            if not isinstance(item, dict):
+                continue
+            t = item.get("type")
+            if t == "turn_context":
+                p = item.get("payload") or {}
+                if p.get("cwd"):
+                    cwds.append(str(p["cwd"]))
+                for root in p.get("workspace_roots") or []:
+                    cwds.append(str(root))
+            elif t == "world_state":
+                d = (item.get("payload") or {}).get("state", {}).get("agents_md", {}).get("directory")
+                if d:
+                    cwds.append(str(d))
+            content = item.get("content")
+            if isinstance(content, list):
+                for c in content:
+                    if isinstance(c, dict) and c.get("text"):
+                        txt = c["text"]
+                        m = re.search(r"current working directory:\s*['\"]([^'\"]+)['\"]", txt)
+                        if m:
+                            cwds.append(m.group(1))
+                        m2 = re.search(r"<cwd>([^<]+)</cwd>", txt)
+                        if m2:
+                            cwds.append(m2.group(1))
+            elif isinstance(content, str):
+                m = re.search(r"current working directory:\s*['\"]([^'\"]+)['\"]", content)
+                if m:
+                    cwds.append(m.group(1))
+                m2 = re.search(r"<cwd>([^<]+)</cwd>", content)
+                if m2:
+                    cwds.append(m2.group(1))
+    return cwds
+
+def resolve_target_dir(codex_args) -> pathlib.Path:
+    target = pathlib.Path.cwd()
+    args_list = list(codex_args)
+    for idx, arg in enumerate(args_list):
+        if arg in ("-C", "--cd") and idx + 1 < len(args_list):
+            target = pathlib.Path(args_list[idx + 1])
+            break
+    try:
+        return target.resolve()
+    except Exception:
+        return target
 
 class Proxy:
     def __init__(self) -> None:
@@ -1083,10 +1180,21 @@ class Proxy:
         return out
 
     async def _pick_account_locked(self, thread_key: str,
-                                   model: Optional[str] = None) -> Optional[Account]:
+                                   model: Optional[str] = None,
+                                   pinned_account: Optional[str] = None) -> Optional[Account]:
         self.sync_pool()
         def can_serve(a):
             return not (model and model in a.unsupported_models)
+        if pinned_account:
+            await self.refresh_all_usage(max_age=ROUTE_USAGE_TTL)
+            cands = [a for a in self.allowed_accounts()
+                     if (a.email.lower() == pinned_account.lower() or a.key == pinned_account) and can_serve(a)]
+            if not cands:
+                log("PINNED account %s cannot serve (not allowed or model unsupported)" % pinned_account)
+                return None
+            a = cands[0]
+            self.routes.remember(thread_key, a.key)
+            return a
         # affinity: keep a chat on its account while that account is still allowed
         cur = self.routes.get(thread_key)
         if cur and cur in self.pool:
@@ -1116,11 +1224,12 @@ class Proxy:
         return a
 
     async def pick_account(self, thread_key: str,
-                           model: Optional[str] = None) -> Optional[Account]:
+                           model: Optional[str] = None,
+                           pinned_account: Optional[str] = None) -> Optional[Account]:
         lock = self._retain_keyed_lock(self.selection_locks, thread_key)
         try:
             async with lock:
-                return await self._pick_account_locked(thread_key, model)
+                return await self._pick_account_locked(thread_key, model, pinned_account=pinned_account)
         finally:
             self._release_keyed_lock(self.selection_locks, thread_key, lock)
 
@@ -1137,15 +1246,45 @@ class Proxy:
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
         path = request.rel_url.raw_path
+        pinned_account = None
+        if path.startswith("/pin/"):
+            parts = path.split("/", 3)
+            if len(parts) >= 3:
+                pinned_account = parts[2]
+                path = "/" + parts[3] if len(parts) == 4 else "/"
+
         # Codex routes its own token refresh here (CODEX_REFRESH_TOKEN_URL_OVERRIDE):
         if path.endswith("/oauth/token"):
-            return await self.handle_refresh(request)
+            return await self.handle_refresh(request, pinned_account=pinned_account)
         # WebSocket upgrade: decline so codex falls back to plain HTTP.
         if request.headers.get("Upgrade", "").lower() == "websocket":
             return web.Response(status=426, text="websocket not proxied; use http")
 
         body = await request.read()
         if path.endswith("/responses"):
+            try:
+                pins = load_pins()
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                log("PINS unreadable (%s) — refusing rather than routing unpinned" % e)
+                return web.json_response(
+                    {"error": {"message": "codexpool: %s is malformed (%s); refusing to "
+                               "route until it parses." % (PINS_FILE, e)}}, status=500)
+            repo_pin = None
+            if pins:
+                with contextlib.suppress(Exception):
+                    for cwd_str in extract_request_cwds(json.loads(body)):
+                        repo_pin = pinned_account_for_dir(pathlib.Path(cwd_str), pins)
+                        if repo_pin:
+                            break
+            if repo_pin:
+                if pinned_account and pinned_account.lower() != repo_pin.lower():
+                    log("REFUSED %s on a repo pinned to %s" % (pinned_account, repo_pin))
+                    audit_auth_event("pinned_repo_other_account_refused", account=pinned_account, path=path)
+                    return web.json_response(
+                        {"error": {"message": "codexpool: this repo is pinned to %s; %s may "
+                                   "not serve it." % (repo_pin, pinned_account)}},
+                        status=403)
+                pinned_account = repo_pin
             hit = deny_match(body)
             if hit is not None:
                 # Log-only by default (operator 2026-09-09 02:30: the block was
@@ -1169,9 +1308,15 @@ class Proxy:
             model = str(json.loads(body).get("model") or "") or None
 
         attempted = set()
-        for attempt in range(len(self.pool) + 1):
-            acct = await self.pick_account(tkey, model)
+        max_attempts = 1 if pinned_account else (len(self.pool) + 1)
+        for attempt in range(max_attempts):
+            acct = await self.pick_account(tkey, model, pinned_account=pinned_account)
             if acct is None:
+                if pinned_account:
+                    return web.json_response(
+                        {"error": {"message": "codexpool: pinned account %s is out of usage "
+                                   "right now (fail-closed: this repo is pinned, no spillover)." % pinned_account}},
+                        status=429)
                 return web.json_response(
                     {"error": {"message": "codexpool: all accounts are out of usage "
                                "right now (every account walled)."}}, status=429)
@@ -1186,6 +1331,11 @@ class Proxy:
                 return resp
             # forward() returned None => account walled; reassign and retry
             self.routes.pop(tkey, None)
+            if pinned_account:
+                return web.json_response(
+                    {"error": {"message": "codexpool: %s is walled or out of usage "
+                               "(fail-closed: this repo is pinned, no spillover)." % pinned_account}},
+                    status=429)
         return web.json_response(
             {"error": {"message": "codexpool: exhausted accounts."}}, status=429)
 
@@ -1344,22 +1494,29 @@ class Proxy:
             await resp.write_eof()
         return resp
 
-    async def handle_refresh(self, request: web.Request):
-        """Serve codex's own token refresh centrally so codex never races the RT."""
+    async def handle_refresh(self, request: web.Request, pinned_account: Optional[str] = None) -> web.Response:
         body = await request.read()
         body_data = parse_oauth_refresh_body(body, request.content_type)
         rt = body_data.get("refresh_token")
         wants_pool_token = wants_pool_managed_token(request, body_data)
         acct = None
-        if rt and not wants_pool_token:
+        if pinned_account:
             for a in self.pool.values():
-                if a.refresh_token == rt:
+                if a.email.lower() == pinned_account.lower() or a.key == pinned_account:
                     acct = a
                     break
-        if acct is None and wants_pool_token:
-            peer = request.transport.get_extra_info("peername") if request.transport else None
-            acct = await self.pick_account("oauth-token:%s" % (peer,))
+        else:
+            if rt and not wants_pool_token:
+                for a in self.pool.values():
+                    if a.refresh_token == rt:
+                        acct = a
+                        break
+            if acct is None and wants_pool_token:
+                peer = request.transport.get_extra_info("peername") if request.transport else None
+                acct = await self.pick_account("oauth-token:%s" % (peer,))
         if acct is None:
+            if pinned_account:
+                return web.json_response({"error": "pinned_account_not_found"}, status=404)
             # unknown RT: forward verbatim (don't break codex), but this is rare.
             async with self.ctrl.post(REFRESH_URL, data=body,
                                       headers={"Content-Type": request.headers.get(
@@ -1369,12 +1526,13 @@ class Proxy:
         if not token_valid_for(acct.access_token):
             refreshed = await refresh_account(self.ctrl, acct)
             if not refreshed:
-                peer = request.transport.get_extra_info("peername") if request.transport else None
-                fallback = await self.pick_account("oauth-token-fallback:%s" % (peer,))
-                if fallback and fallback.key != acct.key:
-                    acct = fallback
-                    if not token_valid_for(acct.access_token):
-                        refreshed = await refresh_account(self.ctrl, acct)
+                if not pinned_account:
+                    peer = request.transport.get_extra_info("peername") if request.transport else None
+                    fallback = await self.pick_account("oauth-token-fallback:%s" % (peer,))
+                    if fallback and fallback.key != acct.key:
+                        acct = fallback
+                        if not token_valid_for(acct.access_token):
+                            refreshed = await refresh_account(self.ctrl, acct)
                 if not token_valid_for(acct.access_token):
                     return web.json_response(
                         {"error": "codexpool_no_refreshable_accounts"},
@@ -1917,6 +2075,10 @@ def real_codex_path() -> str:
         with contextlib.suppress(Exception):
             if os.path.realpath(d) == shim_dir:
                 continue
+        # cmux's tab shim and app-bundle wrapper resolve `codex` back to our shim;
+        # picking either here loops shim -> cxp -> cmux -> shim until E2BIG (2026-09-17).
+        if "cmux-cli-shims" in d or "/cmux.app/" in d:
+            continue
         cand = os.path.join(d, "codex")
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
             return os.path.realpath(cand)
@@ -1945,10 +2107,19 @@ def launch(codex_args, apply_preset: bool = True) -> None:
     # (Codex's responses WebSocket is hardcoded to wss://chatgpt.com and ignores
     # chatgpt_base_url, so it would bypass the proxy. requires_openai_auth=true makes
     # the custom provider use the ChatGPT tokens; the proxy injects the real bearer.)
-    pbase = "http://127.0.0.1:%d/backend-api/codex" % port
+    target_dir = resolve_target_dir(codex_args)
+    pinned = pinned_account_for_dir(target_dir, load_pins())
+    if pinned:
+        pbase = "http://127.0.0.1:%d/pin/%s/backend-api/codex" % (port, pinned)
+        refresh_url = "http://127.0.0.1:%d/pin/%s/oauth/token" % (port, pinned)
+        log("launch: pinned to %s for %s" % (pinned, target_dir))
+    else:
+        pbase = "http://127.0.0.1:%d/backend-api/codex" % port
+        refresh_url = "http://127.0.0.1:%d/oauth/token" % port
+
     env = dict(os.environ)
     env["CODEX_HOME"] = str(PLACEHOLDER_HOME)
-    env["CODEX_REFRESH_TOKEN_URL_OVERRIDE"] = "http://127.0.0.1:%d/oauth/token" % port
+    env["CODEX_REFRESH_TOKEN_URL_OVERRIDE"] = refresh_url
     env["NO_PROXY"] = "127.0.0.1,localhost,::1"
     env["no_proxy"] = env["NO_PROXY"]
     # Pool-routing essentials — ALWAYS injected so the single proxy is the only

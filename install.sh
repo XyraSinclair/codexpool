@@ -12,8 +12,11 @@ BINDIR="$HOME/bin"
 mkdir -p "$BINDIR" "$POOL/bin"
 
 # 2. install the canonical proxy/CLI and bridge
-install -m 0755 "$HERE/cxp"        "$BINDIR/cxp"
+# One file: the CLI is a symlink to the agent, so a proxy started from either
+# resolves to the same realpath and is recognized — a copy here made `cxp
+# restart` and the next launch each spawn a proxy (two token refreshers).
 install -m 0700 "$HERE/cxp"        "$POOL/cxp-agent"
+ln -sfn "$POOL/cxp-agent"          "$BINDIR/cxp"
 install -m 0700 "$HERE/cxp-bridge" "$POOL/cxp-bridge"
 echo "installed: $BINDIR/cxp, $POOL/cxp-agent, $POOL/cxp-bridge"
 
@@ -27,6 +30,9 @@ cat > "$POOL/bin/codex" <<'SHIM'
 REAL_CODEX=""
 for d in ${(s/:/)PATH}; do
   [[ "$d" == "$HOME/.codexpool/bin" ]] && continue
+  # cmux's tab shim and app-bundle wrapper resolve `codex` back to this shim;
+  # picking either loops shim -> cxp -> cmux -> shim until exec fails E2BIG.
+  [[ "$d" == *cmux-cli-shims* || "$d" == */cmux.app/* ]] && continue
   if [[ -x "$d/codex" ]]; then REAL_CODEX="$d/codex"; break; fi
 done
 [[ -z "$REAL_CODEX" ]] && { print -u2 "cxp shim: real codex not found on PATH"; exit 127; }
@@ -38,9 +44,7 @@ case "${1:-}" in
   logout|--version|-V|--help|-h|mcp|completion)
     exec "$REAL_CODEX" "$@" ;;
 esac
-# Boundaries (never exopriors-core, never acquisition tooling) are ADVISORY and
-# live in ~/.codex/AGENTS.md (operator 2026-09-09 20:45). No cwd/remote/body
-# matching here: every mechanical guard tried misfired on legitimate repos.
+# No boundary matching here: repo -> account pins live in cxp (pins.json).
 [[ -x "$CXP_AGENT" ]] && exec "$CXP_AGENT" __codex "$@"
 exec "$REAL_CODEX" "$@"
 SHIM
