@@ -1270,12 +1270,20 @@ class Proxy:
                     {"error": {"message": "codexpool: %s is malformed (%s); refusing to "
                                "route until it parses." % (PINS_FILE, e)}}, status=500)
             repo_pin = None
-            if pins:
-                with contextlib.suppress(Exception):
-                    for cwd_str in extract_request_cwds(json.loads(body)):
-                        repo_pin = pinned_account_for_dir(pathlib.Path(cwd_str), pins)
-                        if repo_pin:
-                            break
+            cwds: List[str] = []
+            with contextlib.suppress(Exception):
+                cwds = extract_request_cwds(json.loads(body))
+            for cwd_str in cwds:
+                repo_pin = pinned_account_for_dir(pathlib.Path(cwd_str), pins)
+                if repo_pin:
+                    break
+            if pinned_account and cwds and not repo_pin:
+                # A /pin/<account>/ base URL baked into a client at launch is
+                # stale policy once pins.json (read per request) stops pinning
+                # the repo the request comes from. pins.json is the authority;
+                # the URL pin stays fail-closed only when no cwd is known.
+                log("UNPINNED stale /pin/%s: pins.json no longer pins %s" % (pinned_account, cwds[0]))
+                pinned_account = None
             if repo_pin:
                 if pinned_account and pinned_account.lower() != repo_pin.lower():
                     log("REFUSED %s on a repo pinned to %s" % (pinned_account, repo_pin))
