@@ -1049,9 +1049,24 @@ def pinned_account_for_dir(d: pathlib.Path, pins: list) -> Optional[str]:
             return pin["account"]
     return None
 
+_CWD_PATTERNS = (
+    re.compile(r"current working directory:\s*['\"]([^'\"]+)['\"]"),
+    re.compile(r"<cwd>([^<]+)</cwd>"),
+    # Project context files a harness inlines into its prompt; the file's
+    # directory is a working root (a long-compacted session keeps only these).
+    re.compile(r"<file path=\"([^\"]+)/AGENTS\.md\">"),
+)
+
+def _cwds_in_text(txt: str) -> List[str]:
+    return [m.group(1) for pat in _CWD_PATTERNS for m in pat.finditer(txt)]
+
 def extract_request_cwds(body_dict: dict) -> List[str]:
     cwds = []
-    inp = body_dict.get("input") if isinstance(body_dict, dict) else None
+    if not isinstance(body_dict, dict):
+        return cwds
+    if isinstance(body_dict.get("instructions"), str):
+        cwds.extend(_cwds_in_text(body_dict["instructions"]))
+    inp = body_dict.get("input")
     if isinstance(inp, list):
         for item in inp:
             if not isinstance(item, dict):
@@ -1071,20 +1086,9 @@ def extract_request_cwds(body_dict: dict) -> List[str]:
             if isinstance(content, list):
                 for c in content:
                     if isinstance(c, dict) and c.get("text"):
-                        txt = c["text"]
-                        m = re.search(r"current working directory:\s*['\"]([^'\"]+)['\"]", txt)
-                        if m:
-                            cwds.append(m.group(1))
-                        m2 = re.search(r"<cwd>([^<]+)</cwd>", txt)
-                        if m2:
-                            cwds.append(m2.group(1))
+                        cwds.extend(_cwds_in_text(c["text"]))
             elif isinstance(content, str):
-                m = re.search(r"current working directory:\s*['\"]([^'\"]+)['\"]", content)
-                if m:
-                    cwds.append(m.group(1))
-                m2 = re.search(r"<cwd>([^<]+)</cwd>", content)
-                if m2:
-                    cwds.append(m2.group(1))
+                cwds.extend(_cwds_in_text(content))
     return cwds
 
 def resolve_target_dir(codex_args) -> pathlib.Path:
