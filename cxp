@@ -1314,6 +1314,11 @@ class Proxy:
                                    "a Claude subagent instead." % hit}}, status=400)
                 log("GUARD-OBSERVE %s matched %r (%d bytes) — log-only, forwarded" % (path, hit, len(body)))
                 audit_auth_event("sensitive_guard_observed", pattern=hit, path=path, bytes=len(body))
+        if (request.method == "GET" and not pinned_account
+                and path.split("?", 1)[0].rstrip("/").endswith("/codex/models")):
+            resp = await self.models_catalog(request, path)
+            if resp is not None:
+                return resp
         tkey = self.thread_key(body, request)
         model = None
         with contextlib.suppress(Exception):
@@ -1324,6 +1329,15 @@ class Proxy:
         for attempt in range(max_attempts):
             acct = await self.pick_account(tkey, model, pinned_account=pinned_account)
             if acct is None:
+                if pinned_account and model and any(
+                        model in a.unsupported_models for a in self.allowed_accounts()
+                        if pinned_account.lower() in (a.email.lower(), a.key.lower())):
+                    # Not a quota wall: say so, and with 400 so the client stops
+                    # instead of retrying a plan that will not change by waiting.
+                    return web.json_response(
+                        {"error": {"message": "codexpool: pinned account %s's plan does not offer %s "
+                                   "(fail-closed: this repo is pinned, no spillover)." % (pinned_account, model)}},
+                        status=400)
                 if pinned_account:
                     return web.json_response(
                         {"error": {"message": "codexpool: pinned account %s is out of usage "
@@ -1350,6 +1364,67 @@ class Proxy:
                     status=429)
         return web.json_response(
             {"error": {"message": "codexpool: exhausted accounts."}}, status=429)
+
+    async def models_catalog(self, request, path) -> Optional[web.Response]:
+        """Answer a model-list request with every model any allowed account offers.
+
+        The list is per plan. An account whose subscription lapsed keeps valid
+        tokens and full headroom, so headroom routing sent it every list request
+        and clients saw only its plan's models (2026-12-04: omp offered two and
+        every Codex launch failed "model not found"). Asking each allowed account
+        also teaches the router who lacks which model before a turn pays a 400 to
+        learn it, and forgets a lack once the account lists the model again.
+        Returns None to fall back to ordinary routing.
+        """
+        self.sync_pool()
+        await self.refresh_all_usage(max_age=ROUTE_USAGE_TTL)
+        url = BACKEND_ORIGIN + path
+        if request.rel_url.raw_query_string:
+            url += "?" + request.rel_url.raw_query_string
+        base = {k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP}
+        base["Accept-Encoding"] = "identity"
+
+        async def ask(acct):
+            for tok_try in range(2):
+                headers = dict(base, **{"Authorization": "Bearer " + acct.access_token,
+                                        "ChatGPT-Account-Id": acct.account_id})
+                try:
+                    async with self.fwd.get(url, headers=headers, allow_redirects=False,
+                                            timeout=aiohttp.ClientTimeout(total=30)) as up:
+                        if up.status == 401 and tok_try == 0:
+                            if await refresh_account(self.ctrl, acct):
+                                continue
+                            return None
+                        if up.status != 200:
+                            return None
+                        models = json.loads(await up.read()).get("models")
+                        if not isinstance(models, list):
+                            return None
+                        return acct, [m for m in models if isinstance(m, dict) and m.get("slug")]
+                except Exception as e:
+                    log("models catalog: %s unavailable: %s" % (acct.email, e))
+                    return None
+            return None
+
+        answers = [r for r in await asyncio.gather(*(ask(a) for a in self.allowed_accounts())) if r]
+        if not answers:
+            return None
+        answers.sort(key=lambda r: len(r[1]), reverse=True)
+        merged = {}
+        for _, models in answers:
+            for m in models:
+                merged.setdefault(m["slug"], m)
+        for acct, models in answers:
+            own = {m["slug"] for m in models}
+            lacks = set(merged) - own
+            if lacks != acct.unsupported_models & set(merged):
+                log("models catalog: %s offers %d of %d; lacks %s" % (
+                    acct.email, len(own), len(merged), ", ".join(sorted(lacks)) or "none"))
+            acct.unsupported_models = (acct.unsupported_models - own) | lacks
+        log("%s %s -> merged %d models from %d accounts [200]" % (
+            request.method, path, len(merged), len(answers)))
+        return web.json_response({"models": list(merged.values())},
+                                 headers={"Cache-Control": "private, no-store"})
 
     async def forward(self, request, path, body, acct, tkey, model=None):
         """Forward to upstream on `acct`. Returns a response, or None to signal a
@@ -2094,7 +2169,7 @@ def real_codex_path() -> str:
         cand = os.path.join(d, "codex")
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
             return os.path.realpath(cand)
-    for fb in (os.path.expanduser("~/.nvm/versions/node/v24.13.1/bin/codex"),):
+    for fb in (os.path.expanduser("~/.bun/bin/codex"),):
         if os.path.isfile(fb):
             return os.path.realpath(fb)
     return "codex"
