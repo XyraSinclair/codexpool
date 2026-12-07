@@ -103,6 +103,7 @@ def env_bool(name: str, default: bool) -> bool:
 
 USAGE_TTL = max(0.0, env_float("CXP_USAGE_TTL_SECONDS", 45.0))
 ROUTE_USAGE_TTL = max(0.0, env_float("CXP_ROUTE_USAGE_TTL_SECONDS", 5.0))
+MODELS_TTL = max(0.0, env_float("CXP_MODELS_TTL_SECONDS", 60.0))
 SPILLOVER_HEADROOM_PCT = max(0, min(100, env_int("CXP_SPILLOVER_HEADROOM_PCT", 10)))
 CXP_AUTO_FIX = env_bool("CXP_AUTO_FIX", True)
 CXP_STATUS_AUTO_FIX = env_bool("CXP_STATUS_AUTO_FIX", False)
@@ -1115,6 +1116,8 @@ class Proxy:
         # by current concurrency rather than historical chats.
         self.selection_locks = {}
         self.usage_locks = {}
+        self.models_locks = {}
+        self.models_cache = {}               # (query, user agent) -> (next round due, fetched at, body)
 
     @staticmethod
     def _retain_keyed_lock(table, key):
@@ -1375,7 +1378,39 @@ class Proxy:
         also teaches the router who lacks which model before a turn pays a 400 to
         learn it, and forgets a lack once the account lists the model again.
         Returns None to fall back to ordinary routing.
+
+        One upstream round per MODELS_TTL per distinct request, not per client
+        poll: clients ask about a hundred times a minute, and passing each one
+        through to every account drew a 429 that walled the whole pool
+        (2026-12-04 05:37). A round that fails serves the last good list.
         """
+        key = (request.rel_url.raw_query_string, request.headers.get("User-Agent", ""))
+        lock = self._retain_keyed_lock(self.models_locks, key)
+        try:
+            async with lock:
+                hit = self.models_cache.get(key)   # (next round due, fetched at, body)
+                now = time.time()
+                if not hit or now >= hit[0]:
+                    body = await self._merge_models(request, path)
+                    now = time.time()
+                    if body is not None:
+                        self.models_cache = {k: v for k, v in self.models_cache.items()
+                                             if now - v[1] < 3600}
+                        hit = self.models_cache[key] = (now + MODELS_TTL, now, body)
+                    elif hit:
+                        log("models catalog: no account answered; serving the list from %ds ago"
+                            % (now - hit[1]))
+                        hit = self.models_cache[key] = (now + MODELS_TTL, hit[1], hit[2])
+                if not hit:
+                    return None
+                return web.Response(body=hit[2], content_type="application/json",
+                                    headers={"Cache-Control": "private, no-store"})
+        finally:
+            self._release_keyed_lock(self.models_locks, key, lock)
+
+    async def _merge_models(self, request, path) -> Optional[bytes]:
+        """Ask every allowed account for its model list; return the union as a
+        JSON body and record what each account lacks. None when none answered."""
         self.sync_pool()
         await self.refresh_all_usage(max_age=ROUTE_USAGE_TTL)
         url = BACKEND_ORIGIN + path
@@ -1425,8 +1460,7 @@ class Proxy:
             acct.unsupported_models = (acct.unsupported_models - own) | lacks
         log("%s %s -> merged %d models from %d accounts [200]" % (
             request.method, path, len(merged), len(answers)))
-        return web.json_response({"models": list(merged.values())},
-                                 headers={"Cache-Control": "private, no-store"})
+        return json.dumps({"models": list(merged.values())}).encode()
 
     async def forward(self, request, path, body, acct, tkey, model=None):
         """Forward to upstream on `acct`. Returns a response, or None to signal a
@@ -2434,6 +2468,26 @@ def cmd_stop() -> None:
 
 
 def cmd_restart() -> None:
+    import subprocess
+    # When the launchd job is installed, launchd must be the one that starts the
+    # proxy. A detached start wins the race against launchd's own respawn, whose
+    # copy then exits 0 as a duplicate, and KeepAlive never starts it again: the
+    # proxy ran unsupervised from 2026-12-04 to 12-07 this way.
+    job = "gui/%d/%s" % (os.getuid(), AGENT_LABEL)
+    if AGENT_PLIST.is_file() and subprocess.run(
+            ["launchctl", "print", job], capture_output=True).returncode == 0:
+        cmd_stop()
+        cp = subprocess.run(["launchctl", "kickstart", "-k", job],
+                            capture_output=True, text=True)
+        if cp.returncode != 0:
+            raise RuntimeError("launchctl kickstart %s failed: %s" % (job, cp.stderr.strip()))
+        for _ in range(150):
+            time.sleep(0.1)
+            port = proxy_alive()
+            if port:
+                print("restarted proxy on 127.0.0.1:%d under launchd." % port)
+                return
+        raise RuntimeError("proxy did not come up under launchd; see %s" % (BASE / "agent.err.log"))
     cmd_stop()
     port = ensure_proxy()
     print("restarted proxy on 127.0.0.1:%d." % port)
