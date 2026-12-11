@@ -58,7 +58,7 @@ exec "$HOME/.codexpool/cxp-agent" "$@"
 SHIM
 cat > "$BINDIR/codsol" <<'SHIM'
 #!/bin/sh
-exec "$HOME/.codexpool/cxp-agent" -m gpt-5.6-sol "$@"
+exec "$HOME/.codexpool/cxp-agent" -m gpt-6.2-sol "$@"
 SHIM
 chmod 0755 "$BINDIR/codxh" "$BINDIR/codsol"
 echo "installed: $BINDIR/codxh, $BINDIR/codsol"
