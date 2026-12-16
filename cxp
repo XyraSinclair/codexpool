@@ -70,9 +70,7 @@ NOTIFY_STATE = BASE / "reauth-notification.json"
 AGENT_PROGRAM = BASE / "cxp-agent"
 PROXY_LOCK = LOCKS / "proxy.lock"
 CONFIG_SYNC_LOCK = LOCKS / "config-sync.lock"
-SHARED_CODEX_HOME = HOME / ".codex"
-SHARED_CODEX_ACCOUNTS = SHARED_CODEX_HOME / "accounts"
-SHARED_CODEX_AUTH = SHARED_CODEX_HOME / "auth.json"
+SHARED_CODEX_ACCOUNTS = HOME / ".codex" / "accounts"
 PLACEHOLDER_HOME = BASE / "codex-home"  # throwaway CODEX_HOME for launched codex
 AGENT_LABEL = "com.codexpool.proxy"
 AGENT_PLIST = HOME / "Library" / "LaunchAgents" / (AGENT_LABEL + ".plist")
@@ -1888,14 +1886,15 @@ def trash_or_remove(path: pathlib.Path) -> None:
         path.unlink(missing_ok=True)
 
 
+def shared_credential_conflicts() -> List[pathlib.Path]:
+    # The desktop app owns ~/.codex/auth.json, not the pool.
+    return sorted(SHARED_CODEX_ACCOUNTS.glob("*.auth.json"))
+
+
 def adopt_credential_conflicts() -> List[pathlib.Path]:
-    """Adopt any orphaned credentials outside ~/.codexpool into the pool,
-    then trash the source file so cxp remains the sole credential owner."""
+    """Import legacy pool accounts and trash their old files."""
     adopted: List[pathlib.Path] = []
-    candidates = sorted(SHARED_CODEX_ACCOUNTS.glob("*.auth.json"))
-    if SHARED_CODEX_AUTH.exists():
-        candidates.append(SHARED_CODEX_AUTH)
-    for path in candidates:
+    for path in shared_credential_conflicts():
         try:
             doc = json.loads(path.read_text())
             tokens = doc.get("tokens") or {}
@@ -1911,13 +1910,6 @@ def adopt_credential_conflicts() -> List[pathlib.Path]:
         except Exception as e:
             log("failed to adopt external credentials from %s: %s" % (path, e))
     return adopted
-
-
-def shared_credential_conflicts() -> List[pathlib.Path]:
-    conflicts = sorted(SHARED_CODEX_ACCOUNTS.glob("*.auth.json"))
-    if SHARED_CODEX_AUTH.exists():
-        conflicts.append(SHARED_CODEX_AUTH)
-    return conflicts
 
 
 def print_credential_conflicts(conflicts: List[pathlib.Path]) -> None:

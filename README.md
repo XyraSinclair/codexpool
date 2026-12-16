@@ -93,9 +93,9 @@ path 3 closes).
 ## Safety / hygiene
 - Never commit credentials. `.gitignore` excludes `accounts/`, `*.auth.json`, logs,
   ports, and `codex-home/`. The source contains **no** secrets.
-- cxp must be the only Codex credential owner. It refuses to launch or refresh
-  while `~/.codex/auth.json` or `~/.codex/accounts/*.auth.json` exists; use
-  `cxp login` so every credential remains under `~/.codexpool/`.
+- `cxp` leaves the desktop app's `~/.codex/auth.json` alone. It imports legacy
+  pool accounts from `~/.codex/accounts/*.auth.json` and moves the originals
+  to the Trash on macOS. Use `cxp login` to add accounts to the pool.
 
 ## License
 MIT — see [LICENSE](LICENSE).
